@@ -264,7 +264,8 @@ admin.put('/content', handle(async (req, res) => {
     let mapEmbed = String(contact.mapEmbed || '').trim();
     const iframeSrc = mapEmbed.match(/<iframe[^>]*\bsrc=["']([^"']+)["']/i);
     if (iframeSrc) mapEmbed = iframeSrc[1].trim();
-    if (mapEmbed && !mapEmbed.startsWith('https://www.google.com/maps/embed')) {
+    if (mapEmbed && mapEmbed !== defaults.mapEmbed &&
+        !mapEmbed.startsWith('https://www.google.com/maps/embed')) {
         throw fail(400, 'Map embed URL must start with https://www.google.com/maps/embed');
     }
     let mapLink = String(contact.mapLink || '').trim();
