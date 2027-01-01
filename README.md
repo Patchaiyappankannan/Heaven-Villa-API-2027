@@ -1,69 +1,863 @@
-# Heaven Villa Server
+# Lé Heaven Inn API
 
-A Node.js server for the Heaven Villa booking system with remote MySQL database connection.
+Node.js + Express backend for the Lé Heaven Inn website, booking system, availability checks, website content, image uploads, and admin dashboard.
 
-## Setup Instructions
+The API uses Microsoft SQL Server through `mssql`.
 
-### 1. Database Configuration
+## Technology
 
-1. **Create a `.env` file** from `.env.example`.
-2. **Set the database values** in `.env`; never commit the `.env` file.
+- Node.js
+- Express
+- Microsoft SQL Server
+- `mssql`
+- `jsonwebtoken`
+- `multer`
+- `nodemailer`
+- `cors`
+- `dotenv`
+- Native Node `crypto`
 
-2. **Get your database credentials from Hostinger**:
-   - Go to your Hostinger control panel
-   - Navigate to "Databases" → "MySQL Databases"
-   - Find your database user credentials
-   - Update the `password` field in `config.js`
+## Project layout
 
-### 2. Remote MySQL Access
-
-Make sure you have created a remote MySQL connection in Hostinger:
-- Go to "Remote MySQL" in your Hostinger control panel
-- Add your server's IP address (or use "Any Host" for testing)
-- Select your database: `u208553116_heavenvilla`
-
-### 3. Test the Connection
-
-Run the test script to verify your database connection:
-```bash
-node test-connection.js
+```text
+Heaven-Villa-API-2027/
+├── app.js                    # Express routes, SQL, auth, booking, uploads
+├── config.js                 # Database, server, email config
+├── package.json              # Dependencies and start command
+├── mssql-create-tables.sql   # SQL table/setup script
+├── query-sitecontent.js      # Read sitecontent.body
+├── test-mssql.js             # Test SQL table access
+├── uploads/                  # Uploaded website images
+└── README.md
 ```
 
-### 4. Start the Server
+## Requirements
 
-```bash
+- Node.js 18 or newer recommended.
+- npm.
+- Microsoft SQL Server database.
+- Database user with permissions to:
+  - Read/write `roomslist`.
+  - Read/write `orderrooms`.
+  - Read/write `sitecontent`.
+  - Read/write `users`.
+  - Create/alter tables when startup setup is used.
+  - Execute `sp_getapplock` / `sp_releaseapplock`.
+- Gmail account/app password for booking confirmation email.
+- Admin username/password/JWT secret.
+
+## Install
+
+Run from the API directory:
+
+```powershell
+cd C:\Users\ADMIN\Documents\GitHub\Heavenvilla\Heaven-Villa-API-2027
+npm install
+```
+
+For a reproducible install:
+
+```powershell
+npm ci
+```
+
+## Environment variables
+
+Create `.env` in the API directory:
+
+```env
+DB_HOST=your-sql-host
+DB_USER=your-sql-user
+DB_PASSWORD=your-sql-password
+DB_NAME=your-database
+DB_PORT=1433
+
+PORT=3005
+
+EMAIL_USER=your-gmail-address@gmail.com
+EMAIL_PASS=your-gmail-app-password
+
+ADMIN_USER=admin
+ADMIN_PASSWORD=change-this-password
+JWT_SECRET=long-random-secret
+```
+
+### Database
+
+- `DB_HOST`: SQL Server host.
+- `DB_USER`: SQL login.
+- `DB_PASSWORD`: SQL password.
+- `DB_NAME`: database name.
+- `DB_PORT`: SQL port, default `1433`.
+
+`config.js` uses:
+
+```text
+encrypt: true
+trustServerCertificate: true
+```
+
+Change those options only if your SQL Server deployment requires different TLS settings.
+
+### Server
+
+- `PORT`: Express port, default `3005`.
+
+### Email
+
+- `EMAIL_USER`: Gmail address used as the sender.
+- `EMAIL_PASS`: Gmail app password.
+
+The API uses Nodemailer Gmail service:
+
+```text
+service: gmail
+auth: EMAIL_USER / EMAIL_PASS
+```
+
+For Gmail, use an app password if the account has 2-step verification.
+
+### Admin authentication
+
+- `ADMIN_USER`: username accepted by `/admin/login`.
+- `ADMIN_PASSWORD`: password accepted by `/admin/login`.
+- `JWT_SECRET`: secret used to sign/verify admin JWTs.
+
+Never expose `ADMIN_PASSWORD` or `JWT_SECRET` to the frontend.
+
+## Start
+
+```powershell
 npm start
 ```
 
-The server will run on `http://localhost:3005`
+This runs:
 
-## API Endpoints
-
-- `GET /roomlist` - Get list of available rooms
-- `POST /orders` - Create a new booking order
-- `POST /check-availability` - Check room availability for specific dates
-
-## Database Tables
-
-The application expects the following tables:
-- `roomslist` - Available rooms
-- `orderrooms` - Booking orders
-
-## Environment Variables
-
-Create a `.env` file:
-```
-DB_HOST=srv1991.hstgr.io
-DB_USER=u208553116_heavenvilla
-DB_PASSWORD=your_password
-DB_NAME=u208553116_heavenvilla
-DB_PORT=3306
+```text
+node app.js
 ```
 
-## Troubleshooting
+The server normally listens on:
 
-If you get connection errors:
-1. Verify your database credentials in `.env`
-2. Check that the remote MySQL connection is created in Hostinger
-3. Ensure your server's IP is whitelisted in Hostinger
-4. Test the connection using `node test-connection.js`
+```text
+http://localhost:3005
+```
+
+## Startup database setup
+
+`app.js` calls `ensureTables()` at startup.
+
+It creates or updates:
+
+- `roomslist`
+- `orderrooms`
+- `sitecontent`
+- `users`
+
+It also:
+
+- Adds `ROOM_COUNT` to `roomslist` if missing.
+- Sets default room counts:
+  - ID 1: 1
+  - ID 2: 3
+  - ID 3: 2
+  - Other IDs: 1
+- Adds `OFFER_ENABLED` to `sitecontent`.
+- Adds default room rows ID 1, 2, and 3.
+- Inserts default `users` row `admin` if missing.
+
+The startup setup uses SQL `IF NOT EXISTS`/`COL_LENGTH` checks.
+
+The database user must have DDL permissions for startup table creation/alteration. If DDL is not allowed, create/update tables manually with `mssql-create-tables.sql`.
+
+## SQL table assumptions
+
+### `roomslist`
+
+The API reads all columns from `roomslist`.
+
+The public room list accepts common room column names:
+
+- ID: `ROOM_TYPE`, `ROOMTYPE`, `ROOM_ID`, `id`, `ID`
+- Price: `ROOM_PRICE`, `PRICE`, `AMOUNT`, `price`, `COST`
+- Name: `ROOM_NAME`, `ROOMNAME`, `name`, `NAME`
+- Description: `ROOM_DESC`, `DESCRIPTION`, `description`
+- Image: `ROOM_IMAGE`, `IMAGE`, `image`
+- Count: `ROOM_COUNT`, `ROOMCOUNT`, `room_count`
+
+Startup setup expects `ID`, `NAME`, `COST`, and `ROOM_COUNT`.
+
+`ROOM_COUNT` is the physical quantity available for that room type.
+
+### `orderrooms`
+
+Expected booking columns:
+
+```text
+ID
+CUS_NAME
+CUS_EMAIL
+CUS_MOB
+CUS_ROOMTYPE
+CUS_FROMDATE
+CUS_TODATE
+CUS_NOOFROOMS
+CUS_NOOFADULT
+CUS_NOOFCHILDREN
+CUS_AMTPERROOM
+CUS_AMTPERDAY
+CUS_TOTALAMT
+CREATED_DATE
+CUS_PAYMENTID
+CUS_NOOFDAYS
+```
+
+Dates are stored as `dd/mm/yyyy` strings.
+
+Mixed-room booking creates one `orderrooms` row per selected room type.
+
+### `sitecontent`
+
+```text
+id
+body NVARCHAR(MAX)
+OFFER_ENABLED BIT
+```
+
+`body` contains JSON website content:
+
+- Facilities.
+- Contact.
+- Images.
+- Hero images.
+- Special offer.
+
+The API reads row `id=1`.
+
+### `users`
+
+The startup setup creates:
+
+```text
+ID
+username
+password
+```
+
+The API login currently does **not** read this table. It compares submitted credentials to `ADMIN_USER` / `ADMIN_PASSWORD` environment variables.
+
+The default `users` row is not used by current login authentication.
+
+## CORS and JSON
+
+The API enables CORS for all origins:
+
+```text
+app.use(cors())
+```
+
+JSON request limit:
+
+```text
+2 MB
+```
+
+For production, restrict CORS to the frontend domain if required.
+
+## Public endpoints
+
+### `GET /roomlist`
+
+Returns all rows from `roomslist`.
+
+Response example:
+
+```json
+[
+  {
+    "ID": 1,
+    "NAME": "Whole Villa",
+    "COST": 5000,
+    "ROOM_COUNT": 1
+  },
+  {
+    "ID": 2,
+    "NAME": "Deluxe",
+    "COST": 3500,
+    "ROOM_COUNT": 3
+  }
+]
+```
+
+### `POST /check-availability`
+
+Checks whether a requested room count is available.
+
+Request:
+
+```json
+{
+  "CUS_ROOMTYPE": 2,
+  "CUS_FROMDATE": "2027-01-02",
+  "CUS_TODATE": "2027-01-04",
+  "CUS_NOOFROOMS": 2
+}
+```
+
+Dates accept `yyyy-mm-dd` or `dd/mm/yyyy`.
+
+Response includes:
+
+```json
+{
+  "bookingArray": [],
+  "total": 3,
+  "booked": 0,
+  "availableRooms": 3,
+  "available": true,
+  "message": "success"
+}
+```
+
+Invalid room type/count returns `400`.
+
+### `GET /availability`
+
+Returns availability for one room type and date range.
+
+Request:
+
+```text
+GET /availability?roomType=2&checkIn=2027-01-02&checkOut=2027-01-04
+```
+
+Response:
+
+```json
+{
+  "roomType": 2,
+  "total": 3,
+  "booked": 1,
+  "available": 2
+}
+```
+
+Check-out must be after check-in.
+
+### `GET /content`
+
+Returns website content from `sitecontent` row `id=1`.
+
+The API adds/overrides:
+
+```json
+{
+  "offer": {
+    "enabled": true
+  }
+}
+```
+
+`OFFER_ENABLED` is read from the SQL column and returned as a boolean.
+
+If no row exists:
+
+```json
+null
+```
+
+## Booking endpoint
+
+### `POST /orders`
+
+Creates a booking.
+
+The endpoint accepts:
+
+- A legacy single-room payload.
+- A mixed-room `items` payload.
+
+### Common fields
+
+```text
+CUS_NAME
+CUS_EMAIL
+CUS_MOB
+CUS_FROMDATE
+CUS_TODATE
+CUS_NOOFADULT
+CUS_NOOFCHILDREN
+CUS_TOTALAMT
+CREATED_DATE
+CUS_PAYMENTID
+CUS_NOOFDAYS
+```
+
+The API validates:
+
+- Name is not empty.
+- Email has `name@domain.extension`.
+- Mobile has exactly 10 digits.
+- Check-in is today or later.
+- Check-out is after check-in.
+- Adults is a whole number of at least 1.
+- Children is a whole number of at least 0.
+
+Dates are converted to ISO internally and stored as `dd/mm/yyyy`.
+
+### Legacy single-room payload
+
+```json
+{
+  "CUS_NAME": "Guest",
+  "CUS_EMAIL": "guest@example.com",
+  "CUS_MOB": "9876543210",
+  "CUS_ROOMTYPE": 2,
+  "CUS_FROMDATE": "02/01/2027",
+  "CUS_TODATE": "04/01/2027",
+  "CUS_NOOFROOMS": 2,
+  "CUS_NOOFADULT": 6,
+  "CUS_NOOFCHILDREN": 0,
+  "CUS_AMTPERROOM": 3500,
+  "CUS_AMTPERDAY": 7000,
+  "CUS_TOTALAMT": 14000,
+  "CREATED_DATE": "01/01/2027",
+  "CUS_PAYMENTID": "PAY_AT_HOTEL",
+  "CUS_NOOFDAYS": 2
+}
+```
+
+The API uses the database room price and recalculates the total. Client-supplied prices are not trusted.
+
+### Mixed-room payload
+
+```json
+{
+  "CUS_NAME": "Guest",
+  "CUS_EMAIL": "guest@example.com",
+  "CUS_MOB": "9876543210",
+  "CUS_FROMDATE": "02/01/2027",
+  "CUS_TODATE": "04/01/2027",
+  "CUS_NOOFADULT": 6,
+  "CUS_NOOFCHILDREN": 0,
+  "CUS_TOTALAMT": 14000,
+  "CREATED_DATE": "01/01/2027",
+  "CUS_PAYMENTID": "PAY_AT_HOTEL",
+  "CUS_NOOFDAYS": 2,
+  "items": [
+    { "CUS_ROOMTYPE": 2, "CUS_NOOFROOMS": 1 },
+    { "CUS_ROOMTYPE": 3, "CUS_NOOFROOMS": 1 }
+  ]
+}
+```
+
+`items` must:
+
+- Be a non-empty array.
+- Contain room type 1, 2, or 3.
+- Contain a positive integer room quantity.
+
+The API:
+
+1. Loads `roomslist`.
+2. Finds each selected room type.
+3. Gets database `ROOM_COUNT`.
+4. Rejects quantities above configured capacity.
+5. Calculates adult capacity:
+   - Type 2 Deluxe: 4 adults per room.
+   - Type 3 Classic: 3 adults per room.
+   - Other types: 4 adults per room.
+6. Rejects total guest count above total capacity.
+7. Rejects mixing whole-villa type 1 with individual room types.
+8. Checks availability for every item.
+9. Calculates total from database prices.
+10. Creates one `orderrooms` row per item.
+11. Sends one confirmation email.
+
+Adult/child distribution across mixed rows is calculated internally:
+
+- Adults fill each item capacity first.
+- Remaining children fill remaining capacity.
+- Each row receives its own adult/child counts.
+
+### Booking lock
+
+The API uses SQL application lock:
+
+```text
+sp_getapplock @Resource='hv_booking'
+```
+
+This serializes booking creation and availability checks.
+
+Lock timeout failure returns `503`.
+
+The lock is released in `finally`.
+
+### Booking response
+
+Success:
+
+```json
+{
+  "message": "Order placed successfully",
+  "ids": [101, 102],
+  "id": 101
+}
+```
+
+Legacy single-room success also returns `ids` with one ID.
+
+### Email failure
+
+If booking rows are saved but email delivery fails:
+
+```text
+HTTP 500
+Error sending email
+```
+
+The frontend should treat this as a saved booking with a confirmation-email warning.
+
+## Availability logic
+
+`availability()`:
+
+1. Finds bookings overlapping the date range.
+2. Loads `roomslist` and `ROOM_COUNT`.
+3. Uses fallback count:
+   - Room type 1: 1
+   - Room type 2: 3
+   - Room type 3: 2
+   - Other: 0
+4. Calculates the busiest overlapping night.
+5. Returns available rooms.
+
+For room type 1:
+
+- Any individual room booking blocks the whole villa.
+- Whole-villa bookings consume whole-villa quantity.
+
+For individual room types:
+
+- A whole-villa booking blocks all individual room availability.
+- Same-type bookings consume that room type quantity.
+
+Dates are compared as ISO dates. Stored booking dates are converted from `dd/mm/yyyy`.
+
+The date interval is:
+
+```text
+check-in <= night < check-out
+```
+
+Checkout is not treated as a booked night.
+
+## Admin authentication
+
+### `POST /admin/login`
+
+Request:
+
+```json
+{
+  "username": "admin",
+  "password": "password"
+}
+```
+
+The API:
+
+- Uses timing-safe SHA-256 comparison.
+- Compares to `ADMIN_USER` / `ADMIN_PASSWORD`.
+- Limits failed attempts per IP to 5.
+- Clears login failures after 15 minutes.
+- Returns a JWT valid for 8 hours.
+
+Success:
+
+```json
+{
+  "token": "<jwt>"
+}
+```
+
+JWT payload:
+
+```json
+{
+  "sub": "admin"
+}
+```
+
+### Admin authorization
+
+All routes below `/admin` except `/admin/login` require:
+
+```text
+Authorization: Bearer <jwt>
+```
+
+The API verifies:
+
+- JWT signature.
+- `JWT_SECRET`.
+- `sub` equals `ADMIN_USER`.
+
+Invalid/expired token returns `401`.
+
+## Admin endpoints
+
+### `GET /admin/orders`
+
+Returns all booking rows, newest primary key first.
+
+Each row includes `_id` from the primary key.
+
+### `DELETE /admin/orders/:id`
+
+Deletes one booking row.
+
+### `GET /admin/rooms`
+
+Returns:
+
+```json
+{
+  "columns": ["ID", "NAME", "COST", "ROOM_COUNT"],
+  "rooms": []
+}
+```
+
+`columns` excludes identity columns.
+
+### `POST /admin/rooms`
+
+Creates a room row.
+
+The body may contain any non-identity `roomslist` column:
+
+```json
+{
+  "NAME": "Deluxe",
+  "COST": 3500,
+  "ROOM_COUNT": 3
+}
+```
+
+### `PUT /admin/rooms/:id`
+
+Updates room fields.
+
+When `ROOM_COUNT` changes:
+
+- Must be a whole number at least 1.
+- Cannot be lower than rooms already booked on any upcoming date.
+- Uses `availability()` with the requested count override.
+
+### `DELETE /admin/rooms/:id`
+
+Deletes one room row.
+
+### `PUT /admin/content`
+
+Saves website content.
+
+Request:
+
+```json
+{
+  "facilities": [["Swimming pool", "Description"]],
+  "contact": {
+    "address": "...",
+    "phone": "...",
+    "email": "...",
+    "mapEmbed": "...",
+    "mapLink": "..."
+  },
+  "images": {},
+  "heroImages": [],
+  "offer": {}
+}
+```
+
+Validation:
+
+- `facilities` must be an array.
+- `contact` is required.
+- Map embed must be empty/default or start with `https://www.google.com/maps/embed`.
+- Map link must start with `https://`.
+- An iframe `src` is extracted from map embed HTML.
+
+The API stores JSON in `sitecontent.body`.
+
+### `PUT /admin/offer-enabled`
+
+Request:
+
+```json
+{
+  "enabled": true
+}
+```
+
+Updates `sitecontent.OFFER_ENABLED`.
+
+### `POST /admin/upload`
+
+Multipart form upload:
+
+```text
+file=<image>
+```
+
+Allowed:
+
+- `image/jpeg`
+- `image/png`
+- `image/webp`
+
+Maximum:
+
+```text
+5 MB
+```
+
+Response:
+
+```json
+{
+  "url": "/uploads/<filename>"
+}
+```
+
+Uploaded files are served from:
+
+```text
+/uploads/<filename>
+```
+
+### `DELETE /admin/upload/:filename`
+
+Deletes an uploaded file.
+
+The filename is sanitized with `path.basename`.
+
+## Uploaded files
+
+Uploads are stored in:
+
+```text
+uploads/
+```
+
+Filename format:
+
+```text
+<timestamp>-<random hex><original extension>
+```
+
+The API serves the directory statically:
+
+```text
+app.use('/uploads', express.static(uploadDir))
+```
+
+Delete missing files is treated as success.
+
+## Error responses
+
+Errors use:
+
+```json
+{
+  "error": "message"
+}
+```
+
+Status codes include:
+
+- `400`: invalid input/date/room request.
+- `401`: invalid/expired admin session.
+- `404`: room/order/content not found.
+- `409`: insufficient availability or ROOM_COUNT below existing bookings.
+- `429`: too many login attempts or global attempts.
+- `500`: server/database/email error.
+- `503`: JWT secret missing or SQL application lock busy.
+
+The global error handler logs status `>=500` errors.
+
+## SQL helper scripts
+
+### `test-mssql.js`
+
+Tests access to:
+
+```text
+roomslist
+orderrooms
+sitecontent
+```
+
+Run:
+
+```powershell
+node test-mssql.js
+```
+
+### `query-sitecontent.js`
+
+Reads `sitecontent.body` for `id=1`.
+
+Run:
+
+```powershell
+node query-sitecontent.js
+```
+
+### `mssql-create-tables.sql`
+
+Creates:
+
+- `roomslist`
+- `orderrooms`
+- `sitecontent`
+- `users`
+
+It also adds missing `ROOM_COUNT` / `OFFER_ENABLED` columns and inserts default rows.
+
+Run it in SQL Server Management Studio or another SQL client when startup DDL is unavailable.
+
+## Production notes
+
+- Restrict CORS to the frontend origin.
+- Use HTTPS.
+- Use a strong `JWT_SECRET`.
+- Use a strong `ADMIN_PASSWORD`.
+- Keep `.env` out of source control.
+- Use a Gmail app password.
+- Ensure SQL login can execute application locks.
+- Ensure SQL login can create/alter tables if `ensureTables()` is used.
+- Use persistent storage for `uploads/` on serverless/container deployments.
+- Run database backups.
+- Monitor email failures.
+- Consider database transactions for mixed-room insertion.
+
+## Current mixed-room limitation
+
+Mixed-room booking inserts one `orderrooms` row per room type.
+
+The API does not currently wrap all mixed-room inserts in a SQL transaction. If insertion fails after one row succeeds, a partial mixed booking can remain.
+
+The current SQL application lock prevents concurrent booking race conditions, but it does not roll back a partial multi-row insert.
+
+## Security notes
+
+- `ADMIN_USER` / `ADMIN_PASSWORD` are compared to environment variables.
+- JWTs expire after 8 hours.
+- Admin login attempts are limited per IP.
+- Admin routes require JWT authorization.
+- `JWT_SECRET` must be configured.
+- Frontend `VITE_*` variables are browser-visible; never place secrets in them.
+- Email app passwords and SQL passwords belong only in server `.env`.
+- The API is the final authority for prices, availability, room capacity, and booking validation.
