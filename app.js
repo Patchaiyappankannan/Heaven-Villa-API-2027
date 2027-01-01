@@ -47,6 +47,7 @@ async function query(text, params = {}) {
 }
 
 function toIso(value) {
+    if (value instanceof Date && !isNaN(value)) return value.toISOString().slice(0, 10);
     const s = String(value || '');
     const iso = s.includes('/') ? s.split('/').reverse().join('-') : s;
     const d = new Date(iso);
@@ -64,30 +65,52 @@ async function findBookings(type, from, to) {
     const text = roomType === 1
         ? `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
            WHERE CUS_ROOMTYPE IN (@t0,@t1,@t2)
-           AND CONVERT(date,CUS_FROMDATE,103) <= @to
-           AND CONVERT(date,CUS_TODATE,103) >= @from`
+           AND CONVERT(date,CUS_FROMDATE,103) < @to
+           AND CONVERT(date,CUS_TODATE,103) > @from`
         : `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
            WHERE CUS_ROOMTYPE IN (@t0,@t1)
-           AND CONVERT(date,CUS_FROMDATE,103) <= @to
-           AND CONVERT(date,CUS_TODATE,103) >= @from`;
+           AND CONVERT(date,CUS_FROMDATE,103) < @to
+           AND CONVERT(date,CUS_TODATE,103) > @from`;
     const result = await query(text, params);
     return result.recordset;
 }
 
-async function availability(type, from, to, count) {
+async function availability(type, from, to, count, totalOverride) {
     const roomType = Number(type);
     const rows = await findBookings(roomType, from, to);
-    let availableRooms = 0;
-    if (roomType === 1) availableRooms = rows.length ? 0 : 1;
-    else {
-        const wholeVillaBooked = rows.some((r) => Number(r.CUS_ROOMTYPE) === 1);
-        if (!wholeVillaBooked) {
-            const used = rows.filter((r) => Number(r.CUS_ROOMTYPE) === roomType)
+    const roomResult = await query('SELECT ID,ROOM_COUNT FROM roomslist');
+    const room = roomResult.recordset.find((r) => Number(r.ID) === roomType);
+    const fallback = roomType === 1 ? 1 : (ROOM_CAPACITY[roomType] || 0);
+    const total = totalOverride === undefined
+        ? Math.max(1, Number(room?.ROOM_COUNT || fallback))
+        : Number(totalOverride);
+    let busiest = 0;
+    const start = new Date(from + 'T00:00:00Z');
+    const end = new Date(to + 'T00:00:00Z');
+    for (let night = start; night < end; night.setUTCDate(night.getUTCDate() + 1)) {
+        const iso = night.toISOString().slice(0, 10);
+        const blocking = rows.filter((r) => {
+            const bookingFrom = toIso(r.CUS_FROMDATE);
+            const bookingTo = toIso(r.CUS_TODATE);
+            return bookingFrom <= iso && bookingTo > iso;
+        });
+        let booked = 0;
+        if (roomType === 1) {
+            const individualBooking = blocking.some((r) => Number(r.CUS_ROOMTYPE) !== 1);
+            if (individualBooking) booked = total;
+            else booked = blocking.filter((r) => Number(r.CUS_ROOMTYPE) === 1)
                 .reduce((sum, r) => sum + Number(r.CUS_NOOFROOMS || 0), 0);
-            availableRooms = Math.max(0, (ROOM_CAPACITY[roomType] || 0) - used);
+        } else {
+            const wholeVillaBooked = blocking.some((r) => Number(r.CUS_ROOMTYPE) === 1);
+            if (wholeVillaBooked) booked = total;
+            else booked = blocking.filter((r) => Number(r.CUS_ROOMTYPE) === roomType)
+                .reduce((sum, r) => sum + Number(r.CUS_NOOFROOMS || 0), 0);
         }
+        busiest = Math.max(busiest, booked);
     }
-    return { bookingArray: rows, availableRooms, available: availableRooms >= count };
+    const availableRooms = Math.max(0, total - busiest);
+    return { bookingArray: rows, total, booked: busiest, availableRooms,
+        available: count === undefined ? availableRooms > 0 : availableRooms >= count };
 }
 
 app.get('/roomlist', handle(async (_req, res) => {
@@ -102,6 +125,16 @@ app.post('/check-availability', handle(async (req, res) => {
     if (![1, 2, 3].includes(type) || !Number.isInteger(count) || count < 1) throw fail(400, 'Invalid room request');
     const result = await availability(type, toIso(b.CUS_FROMDATE), toIso(b.CUS_TODATE), count);
     res.json({ ...result, message: 'success' });
+}));
+
+app.get('/availability', handle(async (req, res) => {
+    const roomType = Number(req.query.roomType);
+    if (![1, 2, 3].includes(roomType)) throw fail(400, 'Invalid room type');
+    const from = toIso(req.query.checkIn);
+    const to = toIso(req.query.checkOut);
+    if (to <= from) throw fail(400, 'Check-out must be after check-in');
+    const result = await availability(roomType, from, to);
+    res.json({ roomType, total: result.total, booked: result.booked, available: result.availableRooms });
 }));
 
 app.post('/orders', handle(async (req, res) => {
@@ -159,11 +192,25 @@ app.post('/orders', handle(async (req, res) => {
 }));
 
 const ready = () => query(`IF NOT EXISTS (SELECT * FROM sys.tables WHERE name='sitecontent')
-    CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL)`);
+    CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL);
+    DECLARE @offerEnabledAdded BIT=0;
+    IF COL_LENGTH('sitecontent','OFFER_ENABLED') IS NULL
+    BEGIN
+        SET @offerEnabledAdded=1;
+        EXEC(N'ALTER TABLE sitecontent ADD OFFER_ENABLED BIT NOT NULL DEFAULT 1');
+    END;
+    IF @offerEnabledAdded=1
+        EXEC(N'UPDATE sitecontent SET OFFER_ENABLED=CASE
+            WHEN TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) IS NULL THEN 1
+            ELSE TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) END
+            WHERE id=1')`);
 app.get('/content', handle(async (_req, res) => {
     await ready();
-    const result = await query('SELECT body FROM sitecontent WHERE id=1');
-    res.json(result.recordset.length ? JSON.parse(result.recordset[0].body) : null);
+    const result = await query('SELECT body,OFFER_ENABLED FROM sitecontent WHERE id=1');
+    if (!result.recordset.length) return res.json(null);
+    const content = JSON.parse(result.recordset[0].body);
+    content.offer = { ...(content.offer || {}), enabled: Boolean(result.recordset[0].OFFER_ENABLED) };
+    res.json(content);
 }));
 
 const admin = express.Router();
@@ -240,6 +287,18 @@ admin.post('/rooms', handle(async (req, res) => {
 }));
 admin.put('/rooms/:id', handle(async (req, res) => {
     const data = await roomData(req.body);
+    if (data.ROOM_COUNT !== undefined) {
+        const count = Number(data.ROOM_COUNT);
+        const roomType = Number(req.params.id);
+        if (!Number.isInteger(count) || count < 1) throw fail(400, 'ROOM_COUNT must be a whole number of at least 1');
+        const maxToResult = await query(`SELECT MAX(CONVERT(date,CUS_TODATE,103)) AS maxTo
+            FROM orderrooms WHERE CONVERT(date,CUS_TODATE,103) > @today`, { today: todayIso() });
+        const maxTo = maxToResult.recordset[0]?.maxTo;
+        if (maxTo) {
+            const result = await availability(roomType, todayIso(), toIso(maxTo), undefined, count);
+            if (count < result.booked) throw fail(409, `ROOM_COUNT cannot be lower than ${result.booked} rooms already booked on an upcoming date`);
+        }
+    }
     const key = await primaryKey('roomslist');
     const sets = Object.keys(data).map((c, i) => `${c}=@v${i}`);
     const params = Object.fromEntries(Object.keys(data).map((c, i) => [`v${i}`, data[c]]));
@@ -280,10 +339,18 @@ admin.put('/content', handle(async (req, res) => {
         facilities, contact: savedContact, images: images || {}, heroImages: Array.isArray(heroImages) ? heroImages : [],
         offer: offer || {},
     });
+    const enabled = offer?.enabled === true || offer?.enabled === 'true';
     await query(`IF EXISTS (SELECT 1 FROM sitecontent WHERE id=1)
-        UPDATE sitecontent SET body=@body WHERE id=1
-        ELSE INSERT INTO sitecontent (id,body) VALUES (1,@body)`, { body });
+        UPDATE sitecontent SET body=@body,OFFER_ENABLED=@enabled WHERE id=1
+        ELSE INSERT INTO sitecontent (id,body,OFFER_ENABLED) VALUES (1,@body,@enabled)`, { body, enabled });
     res.json({ saved: true });
+}));
+admin.put('/offer-enabled', handle(async (req, res) => {
+    const enabled = req.body.enabled === true || req.body.enabled === 'true';
+    await ready();
+    const result = await query(`UPDATE sitecontent SET OFFER_ENABLED=@enabled WHERE id=1`, { enabled });
+    if (!result.rowsAffected[0]) throw fail(404, 'Website content not found');
+    res.json({ enabled });
 }));
 admin.get('/rooms', handle(async (_req, res) => {
     const key = await primaryKey('roomslist');
@@ -320,8 +387,20 @@ async function ensureTables() {
         CREATE TABLE roomslist (
             ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
             NAME NVARCHAR(MAX) NULL,
-            COST INT NOT NULL
+            COST INT NOT NULL,
+            ROOM_COUNT INT NOT NULL DEFAULT 1
         );
+        DECLARE @roomCountAdded BIT=0;
+        IF COL_LENGTH('roomslist','ROOM_COUNT') IS NULL
+        BEGIN
+            SET @roomCountAdded=1;
+            EXEC(N'ALTER TABLE roomslist ADD ROOM_COUNT INT NOT NULL DEFAULT 1');
+        END;
+        IF @roomCountAdded=1
+            EXEC(N'UPDATE roomslist SET ROOM_COUNT=CASE ID WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE 1 END');
+        ELSE
+            EXEC(N'UPDATE roomslist SET ROOM_COUNT=CASE ID WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE 1 END
+                WHERE ROOM_COUNT IS NULL OR ROOM_COUNT < 1');
         IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='orderrooms')
         CREATE TABLE orderrooms (
             ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
@@ -343,6 +422,17 @@ async function ensureTables() {
         );
         IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='sitecontent')
         CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL);
+        DECLARE @offerEnabledAdded BIT=0;
+        IF COL_LENGTH('sitecontent','OFFER_ENABLED') IS NULL
+        BEGIN
+            SET @offerEnabledAdded=1;
+            EXEC(N'ALTER TABLE sitecontent ADD OFFER_ENABLED BIT NOT NULL DEFAULT 1');
+        END;
+        IF @offerEnabledAdded=1
+            EXEC(N'UPDATE sitecontent SET OFFER_ENABLED=CASE
+                WHEN TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) IS NULL THEN 1
+                ELSE TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) END
+                WHERE id=1');
         IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='users')
         CREATE TABLE users (
             ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,

@@ -3,9 +3,22 @@ BEGIN
     CREATE TABLE roomslist (
         ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         NAME NVARCHAR(MAX) NULL,
-        COST INT NOT NULL
+        COST INT NOT NULL,
+        ROOM_COUNT INT NOT NULL DEFAULT 1
     );
 END;
+
+DECLARE @roomCountAdded BIT = 0;
+IF COL_LENGTH('roomslist', 'ROOM_COUNT') IS NULL
+BEGIN
+    SET @roomCountAdded = 1;
+    EXEC(N'ALTER TABLE roomslist ADD ROOM_COUNT INT NOT NULL DEFAULT 1');
+END;
+IF @roomCountAdded = 1
+    EXEC(N'UPDATE roomslist SET ROOM_COUNT = CASE ID WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE 1 END');
+ELSE
+    EXEC(N'UPDATE roomslist SET ROOM_COUNT = CASE ID WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE 1 END
+        WHERE ROOM_COUNT IS NULL OR ROOM_COUNT < 1');
 
 IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'orderrooms')
 BEGIN
@@ -33,9 +46,22 @@ IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sitecontent')
 BEGIN
     CREATE TABLE sitecontent (
         id INT NOT NULL PRIMARY KEY,
-        body NVARCHAR(MAX) NOT NULL
+        body NVARCHAR(MAX) NOT NULL,
+        OFFER_ENABLED BIT NOT NULL DEFAULT 1
     );
 END;
+
+DECLARE @offerEnabledAdded BIT = 0;
+IF COL_LENGTH('sitecontent', 'OFFER_ENABLED') IS NULL
+BEGIN
+    SET @offerEnabledAdded = 1;
+    EXEC(N'ALTER TABLE sitecontent ADD OFFER_ENABLED BIT NOT NULL DEFAULT 1');
+END;
+IF @offerEnabledAdded = 1
+    EXEC(N'UPDATE sitecontent SET OFFER_ENABLED=CASE
+        WHEN TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) IS NULL THEN 1
+        ELSE TRY_CAST(JSON_VALUE(body,''$.offer.enabled'') AS BIT) END
+        WHERE id=1');
 
 IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'users')
 BEGIN
