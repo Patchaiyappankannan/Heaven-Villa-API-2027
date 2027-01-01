@@ -143,40 +143,71 @@ app.post('/orders', handle(async (req, res) => {
     const from = toIso(b.CUS_FROMDATE);
     const to = toIso(b.CUS_TODATE);
     const nights = (new Date(to) - new Date(from)) / 86400000;
-    const count = Number(b.CUS_NOOFROOMS);
     const adults = Number(b.CUS_NOOFADULT);
     const children = Number(b.CUS_NOOFCHILDREN);
     if (!name || !/^\S+@\S+\.\S+$/.test(b.CUS_EMAIL) || !/^\d{10}$/.test(b.CUS_MOB)) throw fail(400, 'Check name, email and mobile');
     if (from < todayIso() || nights < 1) throw fail(400, 'Check the dates');
-    if (![count, adults, children].every(Number.isInteger) || count < 1 || adults < 1 || children < 0) throw fail(400, 'Check rooms and guests');
-    const type = Number(b.CUS_ROOMTYPE);
-    if (![1, 2, 3].includes(type)) throw fail(400, 'Unknown room');
+    if (![adults, children].every(Number.isInteger) || adults < 1 || children < 0) throw fail(400, 'Check rooms and guests');
+    const items = Array.isArray(b.items) && b.items.length
+        ? b.items
+        : [{ CUS_ROOMTYPE: b.CUS_ROOMTYPE, CUS_NOOFROOMS: b.CUS_NOOFROOMS }];
+    if (!items.every((item) => [1, 2, 3].includes(Number(item.CUS_ROOMTYPE)) &&
+        Number.isInteger(Number(item.CUS_NOOFROOMS)) && Number(item.CUS_NOOFROOMS) > 0)) {
+        throw fail(400, 'Unknown room or invalid room count');
+    }
+    const normalizedItems = items.map((item) => ({
+        type: Number(item.CUS_ROOMTYPE),
+        count: Number(item.CUS_NOOFROOMS),
+    }));
+    const totalCount = normalizedItems.reduce((sum, item) => sum + item.count, 0);
     const guests = adults + children;
-    if (type === 1) {
-        if (count !== 1 || guests > 18) throw fail(400, 'Whole villa allows one booking for up to 18 guests');
-    } else if (count > (ROOM_CAPACITY[type] || 0) || guests > count * 2) throw fail(400, 'Individual rooms allow 2 guests per room');
 
     const lock = await query(`DECLARE @result int;
         EXEC @result=sp_getapplock @Resource='hv_booking',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=10000;
         SELECT @result AS result`);
     if (lock.recordset[0].result < 0) throw fail(503, 'Server busy, try again');
-    let id, total;
+    let ids, total;
     try {
         const rooms = (await query('SELECT * FROM roomslist')).recordset;
-        const room = rooms.find((r) => String(r[pick(r, ID_KEYS)]) === String(type));
-        if (!room) throw fail(400, 'Unknown room');
-        const price = Number(room[pick(room, PRICE_KEYS)]);
-        if (!(price > 0)) throw fail(500, 'Room price column not found');
-        const result = await availability(type, from, to, count);
-        if (!result.available) throw fail(409, 'Not enough rooms available for these dates');
-        total = price * count * nights;
-        const inserted = await query(`INSERT INTO orderrooms
-            (CUS_NAME,CUS_EMAIL,CUS_MOB,CUS_ROOMTYPE,CUS_FROMDATE,CUS_TODATE,CUS_NOOFROOMS,CUS_NOOFADULT,CUS_NOOFCHILDREN,CUS_AMTPERROOM,CUS_AMTPERDAY,CUS_TOTALAMT,CREATED_DATE,CUS_PAYMENTID,CUS_NOOFDAYS)
-            VALUES (@name,@email,@mobile,@type,@from,@to,@count,@adults,@children,@price,@perDay,@total,@created,@payment,@nights);
-            SELECT SCOPE_IDENTITY() AS id`,
-            { name, email: b.CUS_EMAIL, mobile: b.CUS_MOB, type, from: dmy(from), to: dmy(to), count, adults, children,
-              price, perDay: price * count, total, created: dmy(todayIso()), payment: 'PAY_AT_HOTEL', nights });
-        id = inserted.recordset[0].id;
+        const selected = normalizedItems.map((item) => {
+            const room = rooms.find((r) => String(r[pick(r, ID_KEYS)]) === String(item.type));
+            if (!room) throw fail(400, 'Unknown room');
+            const roomCapacity = Number(room.ROOM_COUNT || (item.type === 1 ? 1 : ROOM_CAPACITY[item.type] || 0));
+            if (item.count > roomCapacity) throw fail(400, 'Room count exceeds configured capacity');
+            const price = Number(room[pick(room, PRICE_KEYS)]);
+            if (!(price > 0)) throw fail(500, 'Room price column not found');
+            return { ...item, room, price, maxAdults: item.type === 2 ? 4 : item.type === 3 ? 3 : 4 };
+        });
+        const totalCapacity = selected.reduce((sum, item) => sum + item.count * item.maxAdults, 0);
+        if (guests > totalCapacity) throw fail(400, 'Selected rooms capacity is too low');
+        if (selected.some((item) => item.type === 1) && selected.some((item) => item.type !== 1)) {
+            throw fail(400, 'Whole villa cannot be mixed with individual room types');
+        }
+        for (const item of selected) {
+            const result = await availability(item.type, from, to, item.count);
+            if (!result.available) throw fail(409, 'Not enough rooms available for these dates');
+        }
+        total = selected.reduce((sum, item) => sum + item.price * item.count * nights, 0);
+        let adultsLeft = adults;
+        let childrenLeft = children;
+        ids = [];
+        for (const item of selected) {
+            const capacity = item.count * item.maxAdults;
+            const itemAdults = Math.min(adultsLeft, capacity);
+            const itemChildren = Math.min(childrenLeft, Math.max(0, capacity - itemAdults));
+            adultsLeft -= itemAdults;
+            childrenLeft -= itemChildren;
+            const itemTotal = item.price * item.count * nights;
+            const inserted = await query(`INSERT INTO orderrooms
+                (CUS_NAME,CUS_EMAIL,CUS_MOB,CUS_ROOMTYPE,CUS_FROMDATE,CUS_TODATE,CUS_NOOFROOMS,CUS_NOOFADULT,CUS_NOOFCHILDREN,CUS_AMTPERROOM,CUS_AMTPERDAY,CUS_TOTALAMT,CREATED_DATE,CUS_PAYMENTID,CUS_NOOFDAYS)
+                VALUES (@name,@email,@mobile,@type,@from,@to,@count,@adults,@children,@price,@perDay,@total,@created,@payment,@nights);
+                SELECT SCOPE_IDENTITY() AS id`,
+                { name, email: b.CUS_EMAIL, mobile: b.CUS_MOB, type: item.type, from: dmy(from), to: dmy(to),
+                  count: item.count, adults: itemAdults, children: itemChildren, price: item.price,
+                  perDay: item.price * item.count, total: itemTotal, created: dmy(todayIso()),
+                  payment: 'PAY_AT_HOTEL', nights });
+            ids.push(inserted.recordset[0].id);
+        }
     } finally {
         await query(`EXEC sp_releaseapplock @Resource='hv_booking',@LockOwner='Session'`).catch(console.error);
     }
@@ -188,7 +219,7 @@ app.post('/orders', handle(async (req, res) => {
         console.error('Email failed:', err.message);
         return res.status(500).send('Error sending email');
     }
-    res.status(201).json({ message: 'Order placed successfully', id });
+    res.status(201).json({ message: 'Order placed successfully', ids, id: ids[0] });
 }));
 
 const ready = () => query(`IF NOT EXISTS (SELECT * FROM sys.tables WHERE name='sitecontent')
