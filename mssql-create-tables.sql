@@ -1,0 +1,59 @@
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'roomslist')
+BEGIN
+    CREATE TABLE roomslist (
+        ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        NAME NVARCHAR(MAX) NULL,
+        COST INT NOT NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'orderrooms')
+BEGIN
+    CREATE TABLE orderrooms (
+        ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        CUS_NAME NVARCHAR(255) NULL,
+        CUS_EMAIL NVARCHAR(255) NULL,
+        CUS_MOB NVARCHAR(50) NULL,
+        CUS_ROOMTYPE INT NULL,
+        CUS_FROMDATE NVARCHAR(20) NULL,
+        CUS_TODATE NVARCHAR(20) NULL,
+        CUS_NOOFROOMS INT NULL,
+        CUS_NOOFADULT INT NULL,
+        CUS_NOOFCHILDREN INT NULL,
+        CUS_AMTPERROOM INT NULL,
+        CUS_AMTPERDAY INT NULL,
+        CUS_TOTALAMT INT NULL,
+        CREATED_DATE NVARCHAR(20) NULL,
+        CUS_PAYMENTID NVARCHAR(100) NULL,
+        CUS_NOOFDAYS INT NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sitecontent')
+BEGIN
+    CREATE TABLE sitecontent (
+        id INT NOT NULL PRIMARY KEY,
+        body NVARCHAR(MAX) NOT NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'users')
+BEGIN
+    CREATE TABLE users (
+        ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        username NVARCHAR(100) NOT NULL UNIQUE,
+        password NVARCHAR(255) NOT NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM users WHERE username = 'admin')
+    INSERT INTO users (username, password) VALUES ('admin', 'heavenvilla@123');
+
+SET IDENTITY_INSERT roomslist ON;
+IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID = 1)
+    INSERT INTO roomslist (ID, NAME, COST) VALUES (1, 'Whole Villa', 5000);
+IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID = 2)
+    INSERT INTO roomslist (ID, NAME, COST) VALUES (2, 'Deluxe', 3500);
+IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID = 3)
+    INSERT INTO roomslist (ID, NAME, COST) VALUES (3, 'Classic', 2500);
+SET IDENTITY_INSERT roomslist OFF;

@@ -1,0 +1,370 @@
+require('dotenv').config();
+const express = require('express');
+const sql = require('mssql');
+const cors = require('cors');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const { unlink } = require('fs/promises');
+const config = require('./config');
+
+const app = express();
+const pool = new sql.ConnectionPool(config.database);
+const dbReady = pool.connect();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+const uploadDir = path.join(__dirname, 'uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
+app.use('/uploads', express.static(uploadDir));
+const upload = multer({
+    storage: multer.diskStorage({
+        destination: uploadDir,
+        filename: (_req, file, cb) => {
+            const ext = path.extname(file.originalname).toLowerCase();
+            cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
+        },
+    }),
+    limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => cb(null, ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)),
+});
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const handle = (fn) => (req, res, next) => fn(req, res).catch(next);
+const pick = (row, keys) => keys.find((k) => row[k] != null);
+const ID_KEYS = ['ROOM_TYPE', 'ROOMTYPE', 'ROOM_ID', 'id', 'ID'];
+const PRICE_KEYS = ['ROOM_PRICE', 'PRICE', 'AMOUNT', 'price', 'COST'];
+const ROOM_CAPACITY = { 2: 3, 3: 2 };
+
+async function query(text, params = {}) {
+    await dbReady;
+    const request = pool.request();
+    for (const [key, value] of Object.entries(params)) request.input(key, value);
+    return request.query(text);
+}
+
+function toIso(value) {
+    const s = String(value || '');
+    const iso = s.includes('/') ? s.split('/').reverse().join('-') : s;
+    const d = new Date(iso);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(iso) || isNaN(d) || d.toISOString().slice(0, 10) !== iso) throw fail(400, 'Invalid date');
+    return iso;
+}
+const dmy = (iso) => iso.split('-').reverse().join('/');
+const todayIso = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+async function findBookings(type, from, to) {
+    const roomType = Number(type);
+    const types = roomType === 1 ? [1, 2, 3] : [1, roomType];
+    const params = { t0: types[0], t1: types[1], from, to };
+    if (roomType === 1) params.t2 = types[2];
+    const text = roomType === 1
+        ? `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
+           WHERE CUS_ROOMTYPE IN (@t0,@t1,@t2)
+           AND CONVERT(date,CUS_FROMDATE,103) <= @to
+           AND CONVERT(date,CUS_TODATE,103) >= @from`
+        : `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
+           WHERE CUS_ROOMTYPE IN (@t0,@t1)
+           AND CONVERT(date,CUS_FROMDATE,103) <= @to
+           AND CONVERT(date,CUS_TODATE,103) >= @from`;
+    const result = await query(text, params);
+    return result.recordset;
+}
+
+async function availability(type, from, to, count) {
+    const roomType = Number(type);
+    const rows = await findBookings(roomType, from, to);
+    let availableRooms = 0;
+    if (roomType === 1) availableRooms = rows.length ? 0 : 1;
+    else {
+        const wholeVillaBooked = rows.some((r) => Number(r.CUS_ROOMTYPE) === 1);
+        if (!wholeVillaBooked) {
+            const used = rows.filter((r) => Number(r.CUS_ROOMTYPE) === roomType)
+                .reduce((sum, r) => sum + Number(r.CUS_NOOFROOMS || 0), 0);
+            availableRooms = Math.max(0, (ROOM_CAPACITY[roomType] || 0) - used);
+        }
+    }
+    return { bookingArray: rows, availableRooms, available: availableRooms >= count };
+}
+
+app.get('/roomlist', handle(async (_req, res) => {
+    const result = await query('SELECT * FROM roomslist');
+    res.json(result.recordset);
+}));
+
+app.post('/check-availability', handle(async (req, res) => {
+    const b = req.body;
+    const type = Number(b.CUS_ROOMTYPE);
+    const count = Number(b.CUS_NOOFROOMS);
+    if (![1, 2, 3].includes(type) || !Number.isInteger(count) || count < 1) throw fail(400, 'Invalid room request');
+    const result = await availability(type, toIso(b.CUS_FROMDATE), toIso(b.CUS_TODATE), count);
+    res.json({ ...result, message: 'success' });
+}));
+
+app.post('/orders', handle(async (req, res) => {
+    const b = req.body;
+    const name = String(b.CUS_NAME || '').trim();
+    const from = toIso(b.CUS_FROMDATE);
+    const to = toIso(b.CUS_TODATE);
+    const nights = (new Date(to) - new Date(from)) / 86400000;
+    const count = Number(b.CUS_NOOFROOMS);
+    const adults = Number(b.CUS_NOOFADULT);
+    const children = Number(b.CUS_NOOFCHILDREN);
+    if (!name || !/^\S+@\S+\.\S+$/.test(b.CUS_EMAIL) || !/^\d{10}$/.test(b.CUS_MOB)) throw fail(400, 'Check name, email and mobile');
+    if (from < todayIso() || nights < 1) throw fail(400, 'Check the dates');
+    if (![count, adults, children].every(Number.isInteger) || count < 1 || adults < 1 || children < 0) throw fail(400, 'Check rooms and guests');
+    const type = Number(b.CUS_ROOMTYPE);
+    if (![1, 2, 3].includes(type)) throw fail(400, 'Unknown room');
+    const guests = adults + children;
+    if (type === 1) {
+        if (count !== 1 || guests > 18) throw fail(400, 'Whole villa allows one booking for up to 18 guests');
+    } else if (count > (ROOM_CAPACITY[type] || 0) || guests > count * 2) throw fail(400, 'Individual rooms allow 2 guests per room');
+
+    const lock = await query(`DECLARE @result int;
+        EXEC @result=sp_getapplock @Resource='hv_booking',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=10000;
+        SELECT @result AS result`);
+    if (lock.recordset[0].result < 0) throw fail(503, 'Server busy, try again');
+    let id, total;
+    try {
+        const rooms = (await query('SELECT * FROM roomslist')).recordset;
+        const room = rooms.find((r) => String(r[pick(r, ID_KEYS)]) === String(type));
+        if (!room) throw fail(400, 'Unknown room');
+        const price = Number(room[pick(room, PRICE_KEYS)]);
+        if (!(price > 0)) throw fail(500, 'Room price column not found');
+        const result = await availability(type, from, to, count);
+        if (!result.available) throw fail(409, 'Not enough rooms available for these dates');
+        total = price * count * nights;
+        const inserted = await query(`INSERT INTO orderrooms
+            (CUS_NAME,CUS_EMAIL,CUS_MOB,CUS_ROOMTYPE,CUS_FROMDATE,CUS_TODATE,CUS_NOOFROOMS,CUS_NOOFADULT,CUS_NOOFCHILDREN,CUS_AMTPERROOM,CUS_AMTPERDAY,CUS_TOTALAMT,CREATED_DATE,CUS_PAYMENTID,CUS_NOOFDAYS)
+            VALUES (@name,@email,@mobile,@type,@from,@to,@count,@adults,@children,@price,@perDay,@total,@created,@payment,@nights);
+            SELECT SCOPE_IDENTITY() AS id`,
+            { name, email: b.CUS_EMAIL, mobile: b.CUS_MOB, type, from: dmy(from), to: dmy(to), count, adults, children,
+              price, perDay: price * count, total, created: dmy(todayIso()), payment: 'PAY_AT_HOTEL', nights });
+        id = inserted.recordset[0].id;
+    } finally {
+        await query(`EXEC sp_releaseapplock @Resource='hv_booking',@LockOwner='Session'`).catch(console.error);
+    }
+    try {
+        const mail = nodemailer.createTransport({ service: 'gmail', auth: config.email });
+        await mail.sendMail({ from: config.email.user, to: b.CUS_EMAIL, subject: 'Lé Heaven Inn booking confirmation',
+            text: `Your booking is confirmed.\nCheck-in: ${dmy(from)}\nCheck-out: ${dmy(to)}\nTotal: Rs. ${total} (pay at hotel)` });
+    } catch (err) {
+        console.error('Email failed:', err.message);
+        return res.status(500).send('Error sending email');
+    }
+    res.status(201).json({ message: 'Order placed successfully', id });
+}));
+
+const ready = () => query(`IF NOT EXISTS (SELECT * FROM sys.tables WHERE name='sitecontent')
+    CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL)`);
+app.get('/content', handle(async (_req, res) => {
+    await ready();
+    const result = await query('SELECT body FROM sitecontent WHERE id=1');
+    res.json(result.recordset.length ? JSON.parse(result.recordset[0].body) : null);
+}));
+
+const admin = express.Router();
+const hash = (s) => crypto.createHash('sha256').update(String(s)).digest();
+let fails = 0;
+setInterval(() => { fails = 0; }, 15 * 60 * 1000).unref();
+const loginFails = new Map();
+setInterval(() => loginFails.clear(), 15 * 60 * 1000).unref();
+admin.post('/login', handle(async (req, res) => {
+    const ip = req.ip || 'unknown';
+    const attempts = loginFails.get(ip) || 0;
+    if (attempts >= 5) throw fail(429, 'Too many login attempts');
+    const username = String(req.body.username || '');
+    const password = String(req.body.password || '');
+    const valid = crypto.timingSafeEqual(hash(username), hash(process.env.ADMIN_USER || '')) &&
+        crypto.timingSafeEqual(hash(password), hash(process.env.ADMIN_PASSWORD || ''));
+    if (!valid) {
+        loginFails.set(ip, attempts + 1);
+        throw fail(401, 'Wrong username or password');
+    }
+    loginFails.delete(ip);
+    if (!process.env.JWT_SECRET) throw fail(503, 'JWT_SECRET is not set');
+    const token = jwt.sign({ sub: username }, process.env.JWT_SECRET, { expiresIn: '8h' });
+    res.json({ token });
+}));
+admin.use((req, res, next) => {
+    if (fails >= 20) return next(fail(429, 'Too many attempts'));
+    try {
+        const token = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+        const payload = jwt.verify(token, process.env.JWT_SECRET || '');
+        if (payload.sub !== process.env.ADMIN_USER) return next(fail(401, 'Invalid session'));
+        next();
+    } catch (err) {
+        next(fail(401, 'Invalid or expired session'));
+    }
+});
+
+async function primaryKey(table) {
+    const result = await query(`SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+        WHERE TABLE_NAME=@table AND CONSTRAINT_NAME LIKE 'PK_%'`, { table });
+    if (!result.recordset.length) throw fail(500, `${table} has no primary key`);
+    return result.recordset[0].COLUMN_NAME;
+}
+async function roomData(body) {
+    const result = await query(`SELECT COLUMN_NAME,IS_NULLABLE,COLUMNPROPERTY(OBJECT_ID(TABLE_NAME),COLUMN_NAME,'IsIdentity') AS IsIdentity
+        FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='roomslist'`);
+    const data = {};
+    for (const c of result.recordset) {
+        if (!c.IsIdentity && body[c.COLUMN_NAME] !== undefined) data[c.COLUMN_NAME] = body[c.COLUMN_NAME];
+    }
+    if (!Object.keys(data).length) throw fail(400, 'No valid room fields');
+    return data;
+}
+const found = (result) => { if (!result.rowsAffected[0]) throw fail(404, 'Not found'); };
+
+admin.get('/orders', handle(async (_req, res) => {
+    const key = await primaryKey('orderrooms');
+    const result = await query(`SELECT * FROM orderrooms ORDER BY ${key} DESC`);
+    res.json(result.recordset.map((r) => ({ ...r, _id: r[key] })));
+}));
+admin.delete('/orders/:id', handle(async (req, res) => {
+    const key = await primaryKey('orderrooms');
+    const result = await query(`DELETE FROM orderrooms WHERE ${key}=@id`, { id: req.params.id });
+    found(result);
+    res.json({ deleted: 1 });
+}));
+admin.post('/rooms', handle(async (req, res) => {
+    const data = await roomData(req.body);
+    const cols = Object.keys(data);
+    const values = cols.map((c, i) => `@v${i}`);
+    const params = Object.fromEntries(cols.map((c, i) => [`v${i}`, data[c]]));
+    const result = await query(`INSERT INTO roomslist (${cols.join(',')}) VALUES (${values.join(',')}); SELECT SCOPE_IDENTITY() AS id`, params);
+    res.status(201).json({ id: result.recordset[0].id });
+}));
+admin.put('/rooms/:id', handle(async (req, res) => {
+    const data = await roomData(req.body);
+    const key = await primaryKey('roomslist');
+    const sets = Object.keys(data).map((c, i) => `${c}=@v${i}`);
+    const params = Object.fromEntries(Object.keys(data).map((c, i) => [`v${i}`, data[c]]));
+    params.id = req.params.id;
+    const result = await query(`UPDATE roomslist SET ${sets.join(',')} WHERE ${key}=@id`, params);
+    found(result);
+    res.json({ updated: 1 });
+}));
+admin.delete('/rooms/:id', handle(async (req, res) => {
+    const key = await primaryKey('roomslist');
+    const result = await query(`DELETE FROM roomslist WHERE ${key}=@id`, { id: req.params.id });
+    found(result);
+    res.json({ deleted: 1 });
+}));
+admin.put('/content', handle(async (req, res) => {
+    const { facilities, contact, images, heroImages, offer } = req.body;
+    if (!Array.isArray(facilities) || !contact) throw fail(400, 'Invalid content');
+    const defaults = {
+        mapEmbed: 'https://maps.google.com/maps?width=100%25&height=600&hl=en&q=13.0449408,80.1964032&t=&z=17&ie=UTF8&iwloc=B&output=embed',
+        mapLink: 'https://maps.app.goo.gl/fuzUHG8yuhMTgKaq9',
+    };
+    let mapEmbed = String(contact.mapEmbed || '').trim();
+    const iframeSrc = mapEmbed.match(/<iframe[^>]*\bsrc=["']([^"']+)["']/i);
+    if (iframeSrc) mapEmbed = iframeSrc[1].trim();
+    if (mapEmbed && !mapEmbed.startsWith('https://www.google.com/maps/embed')) {
+        throw fail(400, 'Map embed URL must start with https://www.google.com/maps/embed');
+    }
+    let mapLink = String(contact.mapLink || '').trim();
+    if (mapLink && !mapLink.startsWith('https://')) throw fail(400, 'Map link must start with https://');
+    const savedContact = {
+        ...contact,
+        mapEmbed: mapEmbed || defaults.mapEmbed,
+        mapLink: mapLink || defaults.mapLink,
+    };
+    await ready();
+    const body = JSON.stringify({
+        facilities, contact: savedContact, images: images || {}, heroImages: Array.isArray(heroImages) ? heroImages : [],
+        offer: offer || {},
+    });
+    await query(`IF EXISTS (SELECT 1 FROM sitecontent WHERE id=1)
+        UPDATE sitecontent SET body=@body WHERE id=1
+        ELSE INSERT INTO sitecontent (id,body) VALUES (1,@body)`, { body });
+    res.json({ saved: true });
+}));
+admin.get('/rooms', handle(async (_req, res) => {
+    const key = await primaryKey('roomslist');
+    const columns = await query(`SELECT COLUMN_NAME,COLUMNPROPERTY(OBJECT_ID(TABLE_NAME),COLUMN_NAME,'IsIdentity') AS IsIdentity
+        FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='roomslist'`);
+    const rows = await query('SELECT * FROM roomslist');
+    res.json({
+        columns: columns.recordset.filter((c) => !c.IsIdentity).map((c) => c.COLUMN_NAME),
+        rooms: rows.recordset.map((r) => ({ ...r, _id: r[key] })),
+    });
+}));
+admin.post('/upload', upload.single('file'), handle(async (req, res) => {
+    if (!req.file) throw fail(400, 'Image file required');
+    res.json({ url: `/uploads/${req.file.filename}` });
+}));
+admin.delete('/upload/:filename', handle(async (req, res) => {
+    const filename = path.basename(req.params.filename);
+    if (filename !== req.params.filename) throw fail(400, 'Invalid filename');
+    await unlink(path.join(uploadDir, filename)).catch((err) => {
+        if (err.code !== 'ENOENT') throw err;
+    });
+    res.json({ deleted: true });
+}));
+
+app.use('/admin', admin);
+app.use((err, _req, res, _next) => {
+    if (!err.status || err.status >= 500) console.error(err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'An error occurred' });
+});
+
+async function ensureTables() {
+    await query(`
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='roomslist')
+        CREATE TABLE roomslist (
+            ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            NAME NVARCHAR(MAX) NULL,
+            COST INT NOT NULL
+        );
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='orderrooms')
+        CREATE TABLE orderrooms (
+            ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            CUS_NAME NVARCHAR(255) NULL,
+            CUS_EMAIL NVARCHAR(255) NULL,
+            CUS_MOB NVARCHAR(50) NULL,
+            CUS_ROOMTYPE INT NULL,
+            CUS_FROMDATE NVARCHAR(20) NULL,
+            CUS_TODATE NVARCHAR(20) NULL,
+            CUS_NOOFROOMS INT NULL,
+            CUS_NOOFADULT INT NULL,
+            CUS_NOOFCHILDREN INT NULL,
+            CUS_AMTPERROOM INT NULL,
+            CUS_AMTPERDAY INT NULL,
+            CUS_TOTALAMT INT NULL,
+            CREATED_DATE NVARCHAR(20) NULL,
+            CUS_PAYMENTID NVARCHAR(100) NULL,
+            CUS_NOOFDAYS INT NULL
+        );
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='sitecontent')
+        CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL);
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='users')
+        CREATE TABLE users (
+            ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            username NVARCHAR(100) NOT NULL UNIQUE,
+            password NVARCHAR(255) NOT NULL
+        );
+        SET IDENTITY_INSERT roomslist ON;
+        IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID=1)
+            INSERT INTO roomslist (ID,NAME,COST) VALUES (1,'Whole Villa',5000);
+        IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID=2)
+            INSERT INTO roomslist (ID,NAME,COST) VALUES (2,'Deluxe',3500);
+        IF NOT EXISTS (SELECT 1 FROM roomslist WHERE ID=3)
+            INSERT INTO roomslist (ID,NAME,COST) VALUES (3,'Classic',2500);
+        SET IDENTITY_INSERT roomslist OFF;
+        IF NOT EXISTS (SELECT 1 FROM users WHERE username='admin')
+            INSERT INTO users (username,password) VALUES ('admin','heavenvilla@123');
+    `);
+}
+
+(async () => {
+    await ensureTables();
+    app.listen(config.server.port, () => console.log(`Server is running on port ${config.server.port}`));
+})().catch((err) => {
+    console.error('Startup database setup failed:', err);
+    process.exit(1);
+});
