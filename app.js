@@ -10,6 +10,8 @@ const path = require('path');
 const fs = require('fs');
 const { unlink } = require('fs/promises');
 const config = require('./config');
+const { calculateBooking, requiredRooms } = require('./booking-calculator');
+const { calculateAvailability } = require('./availability-calculator');
 
 const app = express();
 const pool = new sql.ConnectionPool(config.database);
@@ -42,6 +44,12 @@ const ROOM_CAPACITY = { 2: 3, 3: 2 };
 async function query(text, params = {}) {
     await dbReady;
     const request = pool.request();
+    for (const [key, value] of Object.entries(params)) request.input(key, value);
+    return request.query(text);
+}
+
+async function txQuery(transaction, text, params = {}) {
+    const request = transaction.request();
     for (const [key, value] of Object.entries(params)) request.input(key, value);
     return request.query(text);
 }
@@ -84,33 +92,8 @@ async function availability(type, from, to, count, totalOverride) {
     const total = totalOverride === undefined
         ? Math.max(1, Number(room?.ROOM_COUNT || fallback))
         : Number(totalOverride);
-    let busiest = 0;
-    const start = new Date(from + 'T00:00:00Z');
-    const end = new Date(to + 'T00:00:00Z');
-    for (let night = start; night < end; night.setUTCDate(night.getUTCDate() + 1)) {
-        const iso = night.toISOString().slice(0, 10);
-        const blocking = rows.filter((r) => {
-            const bookingFrom = toIso(r.CUS_FROMDATE);
-            const bookingTo = toIso(r.CUS_TODATE);
-            return bookingFrom <= iso && bookingTo > iso;
-        });
-        let booked = 0;
-        if (roomType === 1) {
-            const individualBooking = blocking.some((r) => Number(r.CUS_ROOMTYPE) !== 1);
-            if (individualBooking) booked = total;
-            else booked = blocking.filter((r) => Number(r.CUS_ROOMTYPE) === 1)
-                .reduce((sum, r) => sum + Number(r.CUS_NOOFROOMS || 0), 0);
-        } else {
-            const wholeVillaBooked = blocking.some((r) => Number(r.CUS_ROOMTYPE) === 1);
-            if (wholeVillaBooked) booked = total;
-            else booked = blocking.filter((r) => Number(r.CUS_ROOMTYPE) === roomType)
-                .reduce((sum, r) => sum + Number(r.CUS_NOOFROOMS || 0), 0);
-        }
-        busiest = Math.max(busiest, booked);
-    }
-    const availableRooms = Math.max(0, total - busiest);
-    return { bookingArray: rows, total, booked: busiest, availableRooms,
-        available: count === undefined ? availableRooms > 0 : availableRooms >= count };
+    const result = calculateAvailability(roomType, total, rows, from, to, count);
+    return { bookingArray: rows, ...result };
 }
 
 app.get('/roomlist', handle(async (_req, res) => {
@@ -159,16 +142,15 @@ app.post('/orders', handle(async (req, res) => {
         type: Number(item.CUS_ROOMTYPE),
         count: Number(item.CUS_NOOFROOMS),
     }));
-    const totalCount = normalizedItems.reduce((sum, item) => sum + item.count, 0);
-    const guests = adults + children;
-
-    const lock = await query(`DECLARE @result int;
-        EXEC @result=sp_getapplock @Resource='hv_booking',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=10000;
-        SELECT @result AS result`);
-    if (lock.recordset[0].result < 0) throw fail(503, 'Server busy, try again');
-    let ids, total;
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    let ids, total, committed = false;
     try {
-        const rooms = (await query('SELECT * FROM roomslist')).recordset;
+        const lock = await txQuery(transaction, `DECLARE @result int;
+            EXEC @result=sp_getapplock @Resource='hv_booking',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000;
+            SELECT @result AS result`);
+        if (lock.recordset[0].result < 0) throw fail(503, 'Server busy, try again');
+        const rooms = (await txQuery(transaction, 'SELECT * FROM roomslist')).recordset;
         const selected = normalizedItems.map((item) => {
             const room = rooms.find((r) => String(r[pick(r, ID_KEYS)]) === String(item.type));
             if (!room) throw fail(400, 'Unknown room');
@@ -176,40 +158,56 @@ app.post('/orders', handle(async (req, res) => {
             if (item.count > roomCapacity) throw fail(400, 'Room count exceeds configured capacity');
             const price = Number(room[pick(room, PRICE_KEYS)]);
             if (!(price > 0)) throw fail(500, 'Room price column not found');
-            return { ...item, room, price, maxAdults: item.type === 2 ? 4 : item.type === 3 ? 3 : 4 };
+            const maxAdults = Number(room.MAX_ADULTS || (item.type === 2 ? 4 : item.type === 3 ? 3 : 4));
+            const extraAllowed = room.EXTRA_ADULT_ALLOWED === true || Number(room.EXTRA_ADULT_ALLOWED) === 1;
+            const extraCharge = Number(room.EXTRA_ADULT_CHARGE || 0);
+            const maxExtra = Number(room.MAX_EXTRA_ADULTS || 1);
+            if (!(maxAdults > 0) || !Number.isInteger(maxExtra) || maxExtra < 0 ||
+                (extraAllowed && !(extraCharge > 0))) throw fail(500, 'Invalid room occupancy settings');
+            return { ...item, room, price, maxAdults, extraAllowed, extraCharge, maxExtra };
         });
-        const totalCapacity = selected.reduce((sum, item) => sum + item.count * item.maxAdults, 0);
-        if (guests > totalCapacity) throw fail(400, 'Selected rooms capacity is too low');
         if (selected.some((item) => item.type === 1) && selected.some((item) => item.type !== 1)) {
             throw fail(400, 'Whole villa cannot be mixed with individual room types');
+        }
+        if (selected.length === 1) {
+            const item = selected[0];
+            const needed = requiredRooms(adults, item.maxAdults, item.extraAllowed, item.maxExtra);
+            if (item.count < needed) throw fail(400, `Selected rooms are too low. ${needed} rooms needed for ${adults} adults.`);
         }
         for (const item of selected) {
             const result = await availability(item.type, from, to, item.count);
             if (!result.available) throw fail(409, 'Not enough rooms available for these dates');
         }
-        total = selected.reduce((sum, item) => sum + item.price * item.count * nights, 0);
-        let adultsLeft = adults;
-        let childrenLeft = children;
+        let calculation;
+        try {
+            calculation = calculateBooking(selected, adults, children, nights);
+        } catch (err) {
+            throw fail(400, err.message);
+        }
+        total = calculation.total;
         ids = [];
-        for (const item of selected) {
-            const capacity = item.count * item.maxAdults;
-            const itemAdults = Math.min(adultsLeft, capacity);
-            const itemChildren = Math.min(childrenLeft, Math.max(0, capacity - itemAdults));
-            adultsLeft -= itemAdults;
-            childrenLeft -= itemChildren;
-            const itemTotal = item.price * item.count * nights;
-            const inserted = await query(`INSERT INTO orderrooms
-                (CUS_NAME,CUS_EMAIL,CUS_MOB,CUS_ROOMTYPE,CUS_FROMDATE,CUS_TODATE,CUS_NOOFROOMS,CUS_NOOFADULT,CUS_NOOFCHILDREN,CUS_AMTPERROOM,CUS_AMTPERDAY,CUS_TOTALAMT,CREATED_DATE,CUS_PAYMENTID,CUS_NOOFDAYS)
-                VALUES (@name,@email,@mobile,@type,@from,@to,@count,@adults,@children,@price,@perDay,@total,@created,@payment,@nights);
+        for (let index = 0; index < selected.length; index += 1) {
+            const item = selected[index];
+            const calculated = calculation.items[index];
+            const itemRequiredRooms = selected.length === 1
+                ? requiredRooms(adults, item.maxAdults, item.extraAllowed, item.maxExtra)
+                : item.count;
+            const inserted = await txQuery(transaction, `INSERT INTO orderrooms
+                (CUS_NAME,CUS_EMAIL,CUS_MOB,CUS_ROOMTYPE,CUS_FROMDATE,CUS_TODATE,CUS_NOOFROOMS,CUS_NOOFADULT,CUS_NOOFCHILDREN,CUS_AMTPERROOM,CUS_AMTPERDAY,CUS_TOTALAMT,CREATED_DATE,CUS_PAYMENTID,CUS_NOOFDAYS,CUS_PRICE_PER_ROOM,CUS_EXTRA_ADULT_CHARGE,CUS_MAX_ADULTS,CUS_MAX_EXTRA_ADULTS,CUS_EXTRA_ADULT_ALLOWED,CUS_EXTRA_ADULTS,CUS_REQUIRED_ROOMS)
+                VALUES (@name,@email,@mobile,@type,@from,@to,@count,@adults,@children,@price,@perDay,@total,@created,@payment,@nights,@pricePerRoom,@extraCharge,@maxAdults,@maxExtra,@extraAllowed,@extraAdults,@requiredRooms);
                 SELECT SCOPE_IDENTITY() AS id`,
                 { name, email: b.CUS_EMAIL, mobile: b.CUS_MOB, type: item.type, from: dmy(from), to: dmy(to),
-                  count: item.count, adults: itemAdults, children: itemChildren, price: item.price,
-                  perDay: item.price * item.count, total: itemTotal, created: dmy(todayIso()),
-                  payment: 'PAY_AT_HOTEL', nights });
+                  count: item.count, adults: calculated.adults, children: calculated.children, price: item.price,
+                  perDay: calculated.total / nights, total: calculated.total, created: dmy(todayIso()),
+                  payment: 'PAY_AT_HOTEL', nights, pricePerRoom: item.price, extraCharge: item.extraCharge,
+                  maxAdults: item.maxAdults, maxExtra: item.maxExtra, extraAllowed: item.extraAllowed,
+                  extraAdults: calculated.extraAdults, requiredRooms: itemRequiredRooms });
             ids.push(inserted.recordset[0].id);
         }
+        await transaction.commit();
+        committed = true;
     } finally {
-        await query(`EXEC sp_releaseapplock @Resource='hv_booking',@LockOwner='Session'`).catch(console.error);
+        if (!committed) await transaction.rollback().catch(console.error);
     }
     try {
         const mail = nodemailer.createTransport({ service: 'gmail', auth: config.email });
@@ -318,6 +316,30 @@ admin.post('/rooms', handle(async (req, res) => {
 }));
 admin.put('/rooms/:id', handle(async (req, res) => {
     const data = await roomData(req.body);
+    const key = await primaryKey('roomslist');
+    const currentResult = await query(`SELECT * FROM roomslist WHERE ${key}=@id`, { id: req.params.id });
+    const current = currentResult.recordset[0];
+    if (!current) throw fail(404, 'Room not found');
+    if (data.EXTRA_ADULT_ALLOWED !== undefined) {
+        data.EXTRA_ADULT_ALLOWED = data.EXTRA_ADULT_ALLOWED === true || data.EXTRA_ADULT_ALLOWED === 'true';
+    }
+    if (data.COST !== undefined && !(Number(data.COST) > 0)) throw fail(400, 'COST must be positive');
+    if (data.ROOM_COUNT !== undefined && (!Number.isInteger(Number(data.ROOM_COUNT)) || Number(data.ROOM_COUNT) < 1)) {
+        throw fail(400, 'ROOM_COUNT must be a whole number of at least 1');
+    }
+    if (data.MAX_ADULTS !== undefined && (!Number.isInteger(Number(data.MAX_ADULTS)) || Number(data.MAX_ADULTS) < 1)) {
+        throw fail(400, 'MAX_ADULTS must be a whole number of at least 1');
+    }
+    if (data.EXTRA_ADULT_CHARGE !== undefined && !(Number(data.EXTRA_ADULT_CHARGE) >= 0)) {
+        throw fail(400, 'EXTRA_ADULT_CHARGE cannot be negative');
+    }
+    if (data.MAX_EXTRA_ADULTS !== undefined &&
+        (!Number.isInteger(Number(data.MAX_EXTRA_ADULTS)) || Number(data.MAX_EXTRA_ADULTS) < 1)) {
+        throw fail(400, 'MAX_EXTRA_ADULTS must be a whole number of at least 1');
+    }
+    const effectiveAllowed = data.EXTRA_ADULT_ALLOWED ?? (current.EXTRA_ADULT_ALLOWED === true || Number(current.EXTRA_ADULT_ALLOWED) === 1);
+    const effectiveCharge = data.EXTRA_ADULT_CHARGE !== undefined ? Number(data.EXTRA_ADULT_CHARGE) : Number(current.EXTRA_ADULT_CHARGE || 0);
+    if (effectiveAllowed && !(effectiveCharge > 0)) throw fail(400, 'Extra adult charge must be positive when extra adults are enabled');
     if (data.ROOM_COUNT !== undefined) {
         const count = Number(data.ROOM_COUNT);
         const roomType = Number(req.params.id);
@@ -330,7 +352,6 @@ admin.put('/rooms/:id', handle(async (req, res) => {
             if (count < result.booked) throw fail(409, `ROOM_COUNT cannot be lower than ${result.booked} rooms already booked on an upcoming date`);
         }
     }
-    const key = await primaryKey('roomslist');
     const sets = Object.keys(data).map((c, i) => `${c}=@v${i}`);
     const params = Object.fromEntries(Object.keys(data).map((c, i) => [`v${i}`, data[c]]));
     params.id = req.params.id;
@@ -432,6 +453,19 @@ async function ensureTables() {
         ELSE
             EXEC(N'UPDATE roomslist SET ROOM_COUNT=CASE ID WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE 1 END
                 WHERE ROOM_COUNT IS NULL OR ROOM_COUNT < 1');
+        IF COL_LENGTH('roomslist','MAX_ADULTS') IS NULL
+            EXEC(N'ALTER TABLE roomslist ADD MAX_ADULTS INT NOT NULL DEFAULT 4');
+        IF COL_LENGTH('roomslist','EXTRA_ADULT_ALLOWED') IS NULL
+            EXEC(N'ALTER TABLE roomslist ADD EXTRA_ADULT_ALLOWED BIT NOT NULL DEFAULT 0');
+        IF COL_LENGTH('roomslist','EXTRA_ADULT_CHARGE') IS NULL
+            EXEC(N'ALTER TABLE roomslist ADD EXTRA_ADULT_CHARGE INT NOT NULL DEFAULT 0');
+        IF COL_LENGTH('roomslist','MAX_EXTRA_ADULTS') IS NULL
+            EXEC(N'ALTER TABLE roomslist ADD MAX_EXTRA_ADULTS INT NOT NULL DEFAULT 1');
+        EXEC(N'UPDATE roomslist SET MAX_ADULTS=CASE ID WHEN 1 THEN 4 WHEN 2 THEN 4 WHEN 3 THEN 3 ELSE 4 END
+            WHERE MAX_ADULTS IS NULL OR MAX_ADULTS < 1');
+        EXEC(N'UPDATE roomslist SET EXTRA_ADULT_ALLOWED=0 WHERE EXTRA_ADULT_ALLOWED IS NULL');
+        EXEC(N'UPDATE roomslist SET EXTRA_ADULT_CHARGE=0 WHERE EXTRA_ADULT_CHARGE IS NULL OR EXTRA_ADULT_CHARGE < 0');
+        EXEC(N'UPDATE roomslist SET MAX_EXTRA_ADULTS=1 WHERE MAX_EXTRA_ADULTS IS NULL OR MAX_EXTRA_ADULTS < 1');
         IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='orderrooms')
         CREATE TABLE orderrooms (
             ID INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
@@ -451,6 +485,20 @@ async function ensureTables() {
             CUS_PAYMENTID NVARCHAR(100) NULL,
             CUS_NOOFDAYS INT NULL
         );
+        IF COL_LENGTH('orderrooms','CUS_PRICE_PER_ROOM') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_PRICE_PER_ROOM INT NULL');
+        IF COL_LENGTH('orderrooms','CUS_EXTRA_ADULT_CHARGE') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_EXTRA_ADULT_CHARGE INT NULL');
+        IF COL_LENGTH('orderrooms','CUS_MAX_ADULTS') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_MAX_ADULTS INT NULL');
+        IF COL_LENGTH('orderrooms','CUS_MAX_EXTRA_ADULTS') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_MAX_EXTRA_ADULTS INT NULL');
+        IF COL_LENGTH('orderrooms','CUS_EXTRA_ADULT_ALLOWED') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_EXTRA_ADULT_ALLOWED BIT NULL');
+        IF COL_LENGTH('orderrooms','CUS_EXTRA_ADULTS') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_EXTRA_ADULTS INT NULL');
+        IF COL_LENGTH('orderrooms','CUS_REQUIRED_ROOMS') IS NULL
+            EXEC(N'ALTER TABLE orderrooms ADD CUS_REQUIRED_ROOMS INT NULL');
         IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='sitecontent')
         CREATE TABLE sitecontent (id INT PRIMARY KEY, body NVARCHAR(MAX) NOT NULL);
         DECLARE @offerEnabledAdded BIT=0;
