@@ -157,6 +157,8 @@ It creates or updates:
 It also:
 
 - Adds `ROOM_COUNT` to `roomslist` if missing.
+- Adds `MAX_ADULTS`, `EXTRA_ADULT_ALLOWED`, `EXTRA_ADULT_CHARGE`, and `MAX_EXTRA_ADULTS`.
+- Adds booking snapshot columns to `orderrooms`.
 - Sets default room counts:
   - ID 1: 1
   - ID 2: 3
@@ -187,7 +189,23 @@ The public room list accepts common room column names:
 
 Startup setup expects `ID`, `NAME`, `COST`, and `ROOM_COUNT`.
 
-`ROOM_COUNT` is the physical quantity available for that room type.
+`ROOM_COUNT` is the configured quantity available for that room type. For Whole Villa, it is the number of chargeable Villa units, not the number of physical rooms.
+
+Occupancy settings:
+
+- `MAX_ADULTS`: standard adults allowed per room/unit.
+- `EXTRA_ADULT_ALLOWED`: extra-adult toggle.
+- `EXTRA_ADULT_CHARGE`: extra-adult charge per night.
+- `MAX_EXTRA_ADULTS`: maximum extra adults per room/unit.
+
+Defaults:
+
+- Whole Villa: 4 standard adults.
+- Deluxe: 4 standard adults.
+- Classic: 3 standard adults.
+- Extra adults: OFF.
+- Extra charge: 0.
+- Max extra adults: 1.
 
 ### `orderrooms`
 
@@ -210,9 +228,18 @@ CUS_TOTALAMT
 CREATED_DATE
 CUS_PAYMENTID
 CUS_NOOFDAYS
+CUS_PRICE_PER_ROOM
+CUS_EXTRA_ADULT_CHARGE
+CUS_MAX_ADULTS
+CUS_MAX_EXTRA_ADULTS
+CUS_EXTRA_ADULT_ALLOWED
+CUS_EXTRA_ADULTS
+CUS_REQUIRED_ROOMS
 ```
 
 Dates are stored as `dd/mm/yyyy` strings.
+
+The snapshot columns are nullable for old bookings. New bookings save the price, extra-adult charge, occupancy rules, extra adults, and required rooms used at booking time. Old bookings keep their existing `CUS_TOTALAMT` unchanged.
 
 Mixed-room booking creates one `orderrooms` row per selected room type.
 
@@ -427,7 +454,7 @@ Dates are converted to ISO internally and stored as `dd/mm/yyyy`.
 }
 ```
 
-The API uses the database room price and recalculates the total. Client-supplied prices are not trusted.
+The API uses database room settings and recalculates the required rooms, extra adults, and total. Client-supplied prices/totals are not trusted.
 
 ### Mixed-room payload
 
@@ -463,14 +490,11 @@ The API:
 2. Finds each selected room type.
 3. Gets database `ROOM_COUNT`.
 4. Rejects quantities above configured capacity.
-5. Calculates adult capacity:
-   - Type 2 Deluxe: 4 adults per room.
-   - Type 3 Classic: 3 adults per room.
-   - Other types: 4 adults per room.
-6. Rejects total guest count above total capacity.
+5. Calculates required rooms using database `MAX_ADULTS`, `EXTRA_ADULT_ALLOWED`, and `MAX_EXTRA_ADULTS`.
+6. Rejects guests above configured capacity.
 7. Rejects mixing whole-villa type 1 with individual room types.
 8. Checks availability for every item.
-9. Calculates total from database prices.
+9. Calculates total from database price and extra-adult charge, multiplied by nights.
 10. Creates one `orderrooms` row per item.
 11. Sends one confirmation email.
 
@@ -480,9 +504,9 @@ Adult/child distribution across mixed rows is calculated internally:
 - Remaining children fill remaining capacity.
 - Each row receives its own adult/child counts.
 
-### Booking lock
+### Booking transaction and lock
 
-The API uses SQL application lock:
+The API uses a SQL transaction and application lock:
 
 ```text
 sp_getapplock @Resource='hv_booking'
@@ -492,7 +516,7 @@ This serializes booking creation and availability checks.
 
 Lock timeout failure returns `503`.
 
-The lock is released in `finally`.
+The transaction commits only after all booking rows are inserted. Failure rolls back the transaction.
 
 ### Booking response
 
@@ -533,14 +557,16 @@ The frontend should treat this as a saved booking with a confirmation-email warn
 4. Calculates the busiest overlapping night.
 5. Returns available rooms.
 
-For room type 1:
+For room type 1 (Whole Villa):
 
-- Any individual room booking blocks the whole villa.
-- Whole-villa bookings consume whole-villa quantity.
+- A Villa booking blocks all Classic/Deluxe availability.
+- Any Classic/Deluxe booking blocks Villa availability.
+- Villa availability becomes 0 when a Villa booking overlaps the dates.
+- Villa `ROOM_COUNT` is the number of chargeable Villa units.
 
 For individual room types:
 
-- A whole-villa booking blocks all individual room availability.
+- A Whole Villa booking blocks all individual room availability.
 - Same-type bookings consume that room type quantity.
 
 Dates are compared as ISO dates. Stored booking dates are converted from `dd/mm/yyyy`.
@@ -610,9 +636,44 @@ Invalid/expired token returns `401`.
 
 ### `GET /admin/orders`
 
-Returns all booking rows, newest primary key first.
+Supports backend pagination/search:
+
+```text
+GET /admin/orders?page=1&limit=5&search=Patchai&upcoming=true
+```
+
+- `page`: positive integer, default 1.
+- `limit`: positive integer, default 5.
+- `search`: name/mobile substring search across all bookings.
+- `upcoming=true`: only check-in dates today or later.
+
+Response:
+
+```json
+{
+  "orders": [],
+  "totalCount": 0,
+  "page": 1,
+  "limit": 5
+}
+```
+
+Rows are newest by `CREATED_DATE`, then booking ID descending.
 
 Each row includes `_id` from the primary key.
+
+### `GET /admin/dashboard-stats`
+
+Returns:
+
+```json
+{
+  "allBookings": 0,
+  "upcoming": 0,
+  "checkInToday": 0,
+  "bookedValue": 0
+}
+```
 
 ### `DELETE /admin/orders/:id`
 
@@ -841,15 +902,15 @@ Run it in SQL Server Management Studio or another SQL client when startup DDL is
 - Use persistent storage for `uploads/` on serverless/container deployments.
 - Run database backups.
 - Monitor email failures.
-- Consider database transactions for mixed-room insertion.
+- Keep transaction/lock tests in the deployment validation checklist.
 
-## Current mixed-room limitation
+## Current mixed-room behavior
 
 Mixed-room booking inserts one `orderrooms` row per room type.
 
-The API does not currently wrap all mixed-room inserts in a SQL transaction. If insertion fails after one row succeeds, a partial mixed booking can remain.
+The API wraps all mixed-room inserts in a SQL transaction. If insertion fails, the transaction rolls back.
 
-The current SQL application lock prevents concurrent booking race conditions, but it does not roll back a partial multi-row insert.
+The SQL application lock serializes concurrent booking creation and availability checks.
 
 ## Security notes
 
