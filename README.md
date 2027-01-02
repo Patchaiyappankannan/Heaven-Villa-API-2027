@@ -506,13 +506,17 @@ Adult/child distribution across mixed rows is calculated internally:
 
 ### Booking transaction and lock
 
-The API uses a SQL transaction and application lock:
+The API uses a SQL transaction, an application lock, and update/hold row locks
+on `roomslist` while it validates availability and inserts booking rows:
 
 ```text
 sp_getapplock @Resource='hv_booking'
+SELECT ... FROM roomslist WITH (UPDLOCK,HOLDLOCK)
 ```
 
-This serializes booking creation and availability checks.
+The final availability query runs through the same transaction. The database
+room-count rows remain locked until commit/rollback, so concurrent requests
+cannot both claim the same final room.
 
 Lock timeout failure returns `503`.
 
@@ -549,13 +553,17 @@ The frontend should treat this as a saved booking with a confirmation-email warn
 
 1. Finds bookings overlapping the date range.
 2. Loads `roomslist` and `ROOM_COUNT`.
-3. Uses fallback count:
-   - Room type 1: 1
-   - Room type 2: 3
-   - Room type 3: 2
-   - Other: 0
+3. Uses the room type's `ROOM_COUNT` from `roomslist`; missing or invalid values
+   are reported as a configuration error rather than replaced with a hardcoded
+   capacity.
 4. Calculates the busiest overlapping night.
 5. Returns available rooms.
+
+If `orderrooms` contains a `STATUS`, `CUS_STATUS`, or `BOOKING_STATUS` column,
+rows marked `CANCELLED` or `CANCELED` do not consume availability. The current
+setup does not add a booking-status column; bookings removed from
+`orderrooms` (including those deleted from the admin panel) are naturally not
+counted.
 
 For room type 1 (Whole Villa):
 

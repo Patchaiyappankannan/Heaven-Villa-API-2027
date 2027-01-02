@@ -4,6 +4,11 @@ function toIso(value) {
     return iso;
 }
 
+function isCancelled(row) {
+    return ['STATUS', 'CUS_STATUS', 'BOOKING_STATUS'].some((key) =>
+        ['CANCELLED', 'CANCELED'].includes(String(row[key] || '').trim().toUpperCase()));
+}
+
 function calculateAvailability(roomType, total, rows, from, to, count) {
     let busiest = 0;
     const start = new Date(from + 'T00:00:00Z');
@@ -11,6 +16,7 @@ function calculateAvailability(roomType, total, rows, from, to, count) {
     for (let night = start; night < end; night.setUTCDate(night.getUTCDate() + 1)) {
         const iso = night.toISOString().slice(0, 10);
         const blocking = rows.filter((row) => {
+            if (isCancelled(row)) return false;
             const bookingFrom = toIso(row.CUS_FROMDATE);
             const bookingTo = toIso(row.CUS_TODATE);
             return bookingFrom <= iso && bookingTo > iso;

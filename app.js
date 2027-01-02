@@ -39,7 +39,6 @@ const handle = (fn) => (req, res, next) => fn(req, res).catch(next);
 const pick = (row, keys) => keys.find((k) => row[k] != null);
 const ID_KEYS = ['ROOM_TYPE', 'ROOMTYPE', 'ROOM_ID', 'id', 'ID'];
 const PRICE_KEYS = ['ROOM_PRICE', 'PRICE', 'AMOUNT', 'price', 'COST'];
-const ROOM_CAPACITY = { 2: 3, 3: 2 };
 
 async function query(text, params = {}) {
     await dbReady;
@@ -65,33 +64,40 @@ function toIso(value) {
 const dmy = (iso) => iso.split('-').reverse().join('/');
 const todayIso = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-async function findBookings(type, from, to) {
+async function findBookings(type, from, to, executor = query) {
     const roomType = Number(type);
     const types = roomType === 1 ? [1, 2, 3] : [1, roomType];
     const params = { t0: types[0], t1: types[1], from, to };
     if (roomType === 1) params.t2 = types[2];
+    const columnResult = await executor(`SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_NAME='orderrooms'`, {});
+    const knownStatusColumns = new Set(['STATUS', 'CUS_STATUS', 'BOOKING_STATUS']);
+    const statusColumns = columnResult.recordset.map((row) => String(row.COLUMN_NAME))
+        .filter((column) => knownStatusColumns.has(column.toUpperCase()));
+    const notCancelled = statusColumns.map((column) =>
+        `AND ([${column}] IS NULL OR UPPER(LTRIM(RTRIM(CONVERT(nvarchar(50),[${column}])))) NOT IN ('CANCELLED','CANCELED'))`).join('\n');
     const text = roomType === 1
         ? `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
            WHERE CUS_ROOMTYPE IN (@t0,@t1,@t2)
            AND CONVERT(date,CUS_FROMDATE,103) < @to
-           AND CONVERT(date,CUS_TODATE,103) > @from`
+           AND CONVERT(date,CUS_TODATE,103) > @from ${notCancelled}`
         : `SELECT CUS_ROOMTYPE,CUS_NOOFROOMS,CUS_FROMDATE,CUS_TODATE FROM orderrooms
            WHERE CUS_ROOMTYPE IN (@t0,@t1)
            AND CONVERT(date,CUS_FROMDATE,103) < @to
-           AND CONVERT(date,CUS_TODATE,103) > @from`;
-    const result = await query(text, params);
+           AND CONVERT(date,CUS_TODATE,103) > @from ${notCancelled}`;
+    const result = await executor(text, params);
     return result.recordset;
 }
 
-async function availability(type, from, to, count, totalOverride) {
+async function availability(type, from, to, count, totalOverride, executor = query, roomRows) {
     const roomType = Number(type);
-    const rows = await findBookings(roomType, from, to);
-    const roomResult = await query('SELECT ID,ROOM_COUNT FROM roomslist');
+    const rows = await findBookings(roomType, from, to, executor);
+    const roomResult = roomRows ? { recordset: roomRows } : await executor('SELECT ID,ROOM_COUNT FROM roomslist', {});
     const room = roomResult.recordset.find((r) => Number(r.ID) === roomType);
-    const fallback = roomType === 1 ? 1 : (ROOM_CAPACITY[roomType] || 0);
-    const total = totalOverride === undefined
-        ? Math.max(1, Number(room?.ROOM_COUNT || fallback))
-        : Number(totalOverride);
+    if (!room) throw fail(404, 'Room not found');
+    const configuredCount = Number(room.ROOM_COUNT);
+    if (!Number.isInteger(configuredCount) || configuredCount < 1) throw fail(500, 'Invalid configured room count');
+    const total = totalOverride === undefined ? configuredCount : Number(totalOverride);
     const result = calculateAvailability(roomType, total, rows, from, to, count);
     return { bookingArray: rows, ...result };
 }
@@ -138,10 +144,12 @@ app.post('/orders', handle(async (req, res) => {
         Number.isInteger(Number(item.CUS_NOOFROOMS)) && Number(item.CUS_NOOFROOMS) > 0)) {
         throw fail(400, 'Unknown room or invalid room count');
     }
-    const normalizedItems = items.map((item) => ({
-        type: Number(item.CUS_ROOMTYPE),
-        count: Number(item.CUS_NOOFROOMS),
-    }));
+    const itemCounts = new Map();
+    for (const item of items) {
+        const type = Number(item.CUS_ROOMTYPE);
+        itemCounts.set(type, (itemCounts.get(type) || 0) + Number(item.CUS_NOOFROOMS));
+    }
+    const normalizedItems = Array.from(itemCounts, ([type, count]) => ({ type, count }));
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     let ids, total, committed = false;
@@ -150,11 +158,12 @@ app.post('/orders', handle(async (req, res) => {
             EXEC @result=sp_getapplock @Resource='hv_booking',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000;
             SELECT @result AS result`);
         if (lock.recordset[0].result < 0) throw fail(503, 'Server busy, try again');
-        const rooms = (await txQuery(transaction, 'SELECT * FROM roomslist')).recordset;
+        const rooms = (await txQuery(transaction, 'SELECT * FROM roomslist WITH (UPDLOCK,HOLDLOCK) ORDER BY ID')).recordset;
         const selected = normalizedItems.map((item) => {
             const room = rooms.find((r) => String(r[pick(r, ID_KEYS)]) === String(item.type));
             if (!room) throw fail(400, 'Unknown room');
-            const roomCapacity = Number(room.ROOM_COUNT || (item.type === 1 ? 1 : ROOM_CAPACITY[item.type] || 0));
+            const roomCapacity = Number(room.ROOM_COUNT);
+            if (!Number.isInteger(roomCapacity) || roomCapacity < 1) throw fail(500, 'Invalid configured room count');
             if (item.count > roomCapacity) throw fail(400, 'Room count exceeds configured capacity');
             const price = Number(room[pick(room, PRICE_KEYS)]);
             if (!(price > 0)) throw fail(500, 'Room price column not found');
@@ -175,8 +184,9 @@ app.post('/orders', handle(async (req, res) => {
             if (item.count < needed) throw fail(400, `Selected rooms are too low. ${needed} rooms needed for ${adults} adults.`);
         }
         for (const item of selected) {
-            const result = await availability(item.type, from, to, item.count);
-            if (!result.available) throw fail(409, 'Not enough rooms available for these dates');
+            const result = await availability(item.type, from, to, item.count, undefined,
+                (text, params) => txQuery(transaction, text, params), rooms);
+            if (!result.available) throw fail(409, `Only ${result.availableRooms} rooms available`);
         }
         let calculation;
         try {

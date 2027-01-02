@@ -38,3 +38,11 @@ test('check-in on another booking checkout date is allowed', () => {
     assert.equal(result.available, true);
     assert.equal(result.availableRooms, 2);
 });
+
+test('cancelled bookings do not consume room availability', () => {
+    const result = calculateAvailability(3, 2, [
+        { ...booking(3, 2, '02/01/2027', '04/01/2027'), CUS_STATUS: 'Cancelled' },
+    ], '2027-01-02', '2027-01-04', 2);
+    assert.equal(result.available, true);
+    assert.equal(result.availableRooms, 2);
+});
