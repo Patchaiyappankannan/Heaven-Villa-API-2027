@@ -295,10 +295,46 @@ async function roomData(body) {
 }
 const found = (result) => { if (!result.rowsAffected[0]) throw fail(404, 'Not found'); };
 
-admin.get('/orders', handle(async (_req, res) => {
+admin.get('/orders', handle(async (req, res) => {
     const key = await primaryKey('orderrooms');
-    const result = await query(`SELECT * FROM orderrooms ORDER BY ${key} DESC`);
-    res.json(result.recordset.map((r) => ({ ...r, _id: r[key] })));
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 5);
+    const search = String(req.query.search || '').trim();
+    const upcoming = req.query.upcoming === 'true';
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 1000) {
+        throw fail(400, 'Invalid pagination');
+    }
+    const offset = (page - 1) * limit;
+    const params = { offset, limit, search, today: todayIso() };
+    const filters = [];
+    if (search) filters.push(`(CHARINDEX(@search,COALESCE(CUS_NAME,''))>0 OR CHARINDEX(@search,COALESCE(CUS_MOB,''))>0)`);
+    if (upcoming) filters.push(`CONVERT(date,CUS_FROMDATE,103)>=@today`);
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const countResult = await query(`SELECT COUNT(*) AS total FROM orderrooms ${where}`, params);
+    const result = await query(`SELECT * FROM orderrooms ${where}
+        ORDER BY TRY_CONVERT(date,CREATED_DATE,103) DESC,${key} DESC
+        OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY`, params);
+    res.json({
+        orders: result.recordset.map((r) => ({ ...r, _id: r[key] })),
+        totalCount: Number(countResult.recordset[0].total),
+        page,
+        limit,
+    });
+}));
+admin.get('/dashboard-stats', handle(async (_req, res) => {
+    const result = await query(`SELECT
+        COUNT(*) AS allBookings,
+        SUM(CASE WHEN CONVERT(date,CUS_FROMDATE,103)>=@today THEN 1 ELSE 0 END) AS upcoming,
+        SUM(CASE WHEN CONVERT(date,CUS_FROMDATE,103)=@today THEN 1 ELSE 0 END) AS checkInToday,
+        SUM(COALESCE(CUS_TOTALAMT,0)) AS bookedValue
+        FROM orderrooms`, { today: todayIso() });
+    const row = result.recordset[0];
+    res.json({
+        allBookings: Number(row.allBookings || 0),
+        upcoming: Number(row.upcoming || 0),
+        checkInToday: Number(row.checkInToday || 0),
+        bookedValue: Number(row.bookedValue || 0),
+    });
 }));
 admin.delete('/orders/:id', handle(async (req, res) => {
     const key = await primaryKey('orderrooms');
